@@ -6,6 +6,9 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 import java.time.LocalDateTime;
 
+/**
+ * 活动实体
+ */
 @Data
 @TableName("activity")
 public class Activity {
@@ -14,5 +17,8 @@ public class Activity {
     private Long id;
     private String name;
     private Integer status;
+    private LocalDateTime startTime;
+    private LocalDateTime endTime;
     private LocalDateTime createdAt;
+    private LocalDateTime updatedAt;
 }
