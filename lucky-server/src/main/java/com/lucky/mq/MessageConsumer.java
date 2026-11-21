@@ -32,11 +32,13 @@ import java.util.concurrent.TimeUnit;
 /**
  * 消息消费者（场次定向广播 + 幂等消费 + 有限重试 + 死信兜底）
  *
- * 相比初版修正了三处：
+ * 相比初版修正了四处：
  * 1. 重试计数改用业务 messageId，不再用 deliveryTag —— deliveryTag 是 channel 级自增序号，
  *    会复用、重启归零，用它当 Redis key 会让重试计数互相污染。
- * 2. 消费端增加 messageId 幂等，同一条消息重复投递只处理一次。
+ * 2. 抢奖的幂等改成「业务做完才标记完成」。原来是进队就 SETNX 24 小时，
+ *    留下一个致命窗口：标记写完、业务没做、进程崩溃 → 消息重投 → 标记命中 → ack 丢弃 → 业务永久丢失。
  * 3. 抢奖落库失败时回滚 Redis 预扣并回补 DB 库存，保证 Redis / DB 两侧库存一致。
+ * 4. 唯一索引冲突按「同轮次」和「跨轮次」分开处理，不再一律回滚（一律回滚会把已中奖者的名额还回去）。
  */
 @Slf4j
 @Component
@@ -73,6 +75,9 @@ public class MessageConsumer {
      *   → 再插中奖记录（唯一索引兜底）
      *   → 最后广播
      * 任何一步失败都要把 Redis 预扣和 DB 库存回滚掉，让用户可以重新抢。
+     *
+     * 每个「有结论」的分支都必须做三件事：清理在途记录、写完成标记、ack。
+     * 漏掉完成标记，消息会被重复消费；漏掉在途记录清理，补偿任务会白跑一趟。
      */
     @RabbitListener(queues = RabbitConfig.LOTTERY_JOIN_QUEUE)
     public void handleJoin(Map<String, Object> data,
@@ -80,10 +85,12 @@ public class MessageConsumer {
                            @Header(AmqpHeaders.DELIVERY_TAG) long deliveryTag) throws IOException {
         String messageId = asString(data.get("messageId"));
 
-        // 幂等：同一条消息重复投递只处理一次
-        if (!markConsumed(messageId)) {
+        // 幂等只看「已完成」标记：只有真正落库成功的消息才会留下它。
+        // 进程在「已消费、未落库」之间崩溃时标记不存在，broker 重投会重做，
+        // 由 winner 表的唯一索引保证不会重复中奖。
+        if (isProcessed(messageId)) {
             channel.basicAck(deliveryTag, false);
-            log.debug("抢奖消息重复投递，已跳过: messageId={}", messageId);
+            log.debug("抢奖消息已处理过，跳过: messageId={}", messageId);
             return;
         }
 
@@ -92,56 +99,83 @@ public class MessageConsumer {
         Long participantId = asLong(data.get(FIELD_PARTICIPANT_ID));
         Long prizeId = asLong(data.get("prizeId"));
 
-        boolean stockDeducted = false;
+        Winner winner = new Winner();
+        winner.setActivityId(activityId);
+        winner.setRoundId(roundId);
+        winner.setParticipantId(participantId);
+        winner.setPrizeId(prizeId);
+        winner.setStatus(0);
+        winner.setClaimCode(generateClaimCode());
+        winner.setCreatedAt(LocalDateTime.now());
+
+        // 1+2. 库存扣减 + 写中奖记录：必须在同一事务里
+        // 原来是两步独立操作，进程在中间崩溃会导致「库存扣了但中奖记录没写」
+        Integer affected;
         try {
-            // 1+2. 库存扣减 + 写中奖记录：必须在同一事务里
-            // 原来是两步独立操作，进程在中间崩溃会导致「库存扣了但中奖记录没写」
-            // 用 TransactionTemplate 包裹，保证原子性
-            Winner winner = new Winner();
-            winner.setActivityId(activityId);
-            winner.setRoundId(roundId);
-            winner.setParticipantId(participantId);
-            winner.setPrizeId(prizeId);
-            winner.setStatus(0);
-            winner.setClaimCode(generateClaimCode());
-            winner.setCreatedAt(LocalDateTime.now());
-
-            Integer affected;
-            try {
-                affected = transactionTemplate.execute(status -> {
-                    int a = prizeMapper.decreaseStock(prizeId);
-                    if (a == 0) {
-                        return 0;
-                    }
-                    winnerMapper.insert(winner);
-                    return 1;
-                });
-            } catch (DuplicateKeyException e) {
-                // 同一人重复中奖，把 Redis 名额还回去（库存由事务自动回滚）
+            affected = transactionTemplate.execute(status -> {
+                int a = prizeMapper.decreaseStock(prizeId);
+                if (a == 0) {
+                    return 0;
+                }
+                winnerMapper.insert(winner);
+                return 1;
+            });
+        } catch (DuplicateKeyException e) {
+            // 唯一索引冲突要分两种情况，绝不能一律回滚：
+            //   uk_round_participant 冲突 → 本人本轮的记录已经在库里，名额本来就该扣着。
+            //     此时回滚会凭空造出一个幻影名额，所以什么都不做。
+            //   uk_activity_participant 冲突 → 他在别的轮次中过奖，本轮名额确实该还。
+            boolean sameRound = isWinnerInRound(roundId, participantId);
+            if (!sameRound) {
                 seckillService.rollback(roundId, participantId, activityId);
-                channel.basicAck(deliveryTag, false);
-                log.warn("重复中奖记录，已回滚: roundId={}, participantId={}", roundId, participantId);
-                return;
             }
+            finish(roundId, participantId, messageId);
+            channel.basicAck(deliveryTag, false);
+            log.warn("重复中奖记录，{}: roundId={}, participantId={}",
+                    sameRound ? "本轮的记录已存在，保留名额" : "跨轮次重复，已回滚名额",
+                    roundId, participantId);
+            return;
+        } catch (Exception e) {
+            // 事务回滚了：库存没扣、记录没写，名额该还，让用户可以重抢
+            seckillService.rollback(roundId, participantId, activityId);
+            finish(roundId, participantId, messageId);
+            channel.basicAck(deliveryTag, false);
+            log.error("抢奖落库失败，已回滚并丢弃消息: roundId={}, participantId={}, 错误={}",
+                    roundId, participantId, e.getMessage(), e);
+            return;
+        }
 
-            if (affected == null || affected == 0) {
-                // Redis 预扣成功但 DB 没库存，说明两侧已经不一致，必须回滚并告警
+        if (affected == null || affected == 0) {
+            // 扣库存返回 0 有两种完全不同的含义，混在一起处理就会造幻影名额：
+            //   1. 真的没库存了（Redis 与 DB 不一致）→ 名额该还，让用户重抢。
+            //   2. 这条消息是重做，本人本轮的记录上次已经落库、库存上次也扣过了，
+            //      此时库存本来就该是 0 → 名额必须保留，还回去就是多一个抢不掉的幻影。
+            // 光靠 DuplicateKeyException 挡不住第 2 种：decreaseStock 先返回 0，
+            // 根本走不到 insert，唯一索引没机会生效。
+            boolean alreadyWon = isWinnerInRound(roundId, participantId);
+            if (!alreadyWon) {
                 seckillService.rollback(roundId, participantId, activityId);
-                channel.basicAck(deliveryTag, false);
                 log.error("DB 库存不足，Redis 预扣与 DB 不一致: roundId={}, prizeId={}, participantId={}",
                         roundId, prizeId, participantId);
-                return;
+            } else {
+                log.warn("重做时 DB 库存已耗尽，但本轮中奖记录已存在，名额保留: roundId={}, participantId={}",
+                        roundId, participantId);
             }
-            stockDeducted = true;
+            finish(roundId, participantId, messageId);
+            channel.basicAck(deliveryTag, false);
+            return;
+        }
 
-            // 3. 广播中奖结果到场次
-            // 这里刻意不再查 count(*)：大屏的「已抢到 N 人」用的是自己收到的 winnerList.length，
-            // 前端根本不用这个字段。而每条中奖消息都做一次全表 count，1000 人抢中就是 1000 次。
+        // 到这里中奖已经成立：库存扣了、记录写了、事务提交了。
+        // 后续任何失败都不能撤销它 —— 广播只是附带动作，失败顶多大屏晚一点看到。
+        // 原来这里把异常抛给外层 catch，外层会「补回库存 + 回滚名额」但记录留着，
+        // 结果是库存和 winner 数对不上，比广播失败本身严重得多。
+        try {
+            // 大屏要直接显示「谁抢到了」，所以把姓名学号一起带出去
             Map<String, Object> payload = new HashMap<>();
             payload.put("roundId", roundId);
             payload.put("participantId", participantId);
 
-            // 大屏要直接显示「谁抢到了」，所以把姓名学号一起带出去
             Participant p = participantMapper.selectById(participantId);
             payload.put("participantName", p != null ? p.getName() : "幸运儿");
             payload.put("studentId", p != null ? p.getStudentId() : "");
@@ -151,23 +185,15 @@ public class MessageConsumer {
             payload.put("remaining", seckillService.getRemaining(roundId));
 
             webSocketHandler.broadcastToActivity(activityId, "lottery_winner", payload);
-
-            channel.basicAck(deliveryTag, false);
-            log.info("抢奖落库成功: roundId={}, participantId={}, 领奖码={}",
-                    roundId, participantId, winner.getClaimCode());
-
         } catch (Exception e) {
-            // 落库链路异常：回滚 DB 库存与 Redis 预扣，让用户重新抢
-            if (stockDeducted) {
-                prizeMapper.increaseStock(prizeId);
-            }
-            seckillService.rollback(roundId, participantId, activityId);
-
-            // 已经做过补偿，直接丢弃消息，避免重试把库存重复扣回去
-            channel.basicAck(deliveryTag, false);
-            log.error("抢奖落库失败，已回滚并丢弃消息: roundId={}, participantId={}, 错误={}",
+            log.error("中奖广播失败（不影响中奖有效性）: roundId={}, participantId={}, {}",
                     roundId, participantId, e.getMessage(), e);
         }
+
+        finish(roundId, participantId, messageId);
+        channel.basicAck(deliveryTag, false);
+        log.info("抢奖落库成功: roundId={}, participantId={}, 领奖码={}",
+                roundId, participantId, winner.getClaimCode());
     }
 
     // ==================== 弹幕消费 ====================
@@ -178,7 +204,9 @@ public class MessageConsumer {
                               @Header(AmqpHeaders.DELIVERY_TAG) long deliveryTag) throws IOException {
         String messageId = asString(danmakuData.get("messageId"));
 
-        if (!markConsumed(messageId)) {
+        // 弹幕走「进队即占位」的轻量幂等：丢一条弹幕不影响主流程，
+        // 不需要抢奖那套「完成才标记」的强语义。
+        if (!tryMarkConsumed(messageId)) {
             channel.basicAck(deliveryTag, false);
             return;
         }
@@ -259,11 +287,82 @@ public class MessageConsumer {
     // ==================== 幂等与重试 ====================
 
     /**
-     * 标记消息已消费
+     * 抢奖幂等：判断这条消息是否已经真正处理完成
+     *
+     * 只认「完成标记」，不认「占位标记」。
+     * 这是整个补偿链路能成立的前提：如果进队就占位，
+     * 一旦进程在占位之后、落库之前崩溃，重投会被自己的占位挡掉，业务永远不做。
+     */
+    private boolean isProcessed(String messageId) {
+        if (messageId == null || messageId.isEmpty()) {
+            return false;
+        }
+        return Boolean.TRUE.equals(
+                stringRedisTemplate.hasKey(RedisKeys.mqDedupDone(messageId)));
+    }
+
+    /**
+     * 写入抢奖「已完成」标记（成功、失败、重复三种结论都算完成，都不该再重做）
+     */
+    private void markProcessed(String messageId) {
+        if (messageId == null || messageId.isEmpty()) {
+            return;
+        }
+        try {
+            stringRedisTemplate.opsForValue()
+                    .set(RedisKeys.mqDedupDone(messageId), "1", 24, TimeUnit.HOURS);
+        } catch (Exception e) {
+            // 标记写失败只会导致消息被重复消费一次，由唯一索引兜底，不影响正确性
+            log.warn("写入抢奖完成标记失败: messageId={}, {}", messageId, e.getMessage());
+        }
+    }
+
+    /**
+     * 一次消费收尾：清掉在途记录 + 写完成标记
+     */
+    private void finish(Long roundId, Long participantId, String messageId) {
+        removePending(roundId, participantId);
+        markProcessed(messageId);
+    }
+
+    /**
+     * 移除补偿任务的在途记录
+     *
+     * 移除失败不影响正确性：补偿任务查到 DB 已有 winner 会自己清掉。
+     */
+    private void removePending(Long roundId, Long participantId) {
+        if (roundId == null || participantId == null) {
+            return;
+        }
+        try {
+            stringRedisTemplate.opsForZSet()
+                    .remove(RedisKeys.joinPending(), roundId + ":" + participantId);
+        } catch (Exception e) {
+            log.warn("清理在途记录失败: roundId={}, participantId={}, {}", roundId, participantId, e.getMessage());
+        }
+    }
+
+    /**
+     * 该用户在本轮是否已有中奖记录
+     *
+     * 用来区分唯一索引冲突的两种来源，决定名额该保留还是该归还。
+     */
+    private boolean isWinnerInRound(Long roundId, Long participantId) {
+        if (roundId == null || participantId == null) {
+            return false;
+        }
+        Long count = winnerMapper.selectCount(new LambdaQueryWrapper<Winner>()
+                .eq(Winner::getRoundId, roundId)
+                .eq(Winner::getParticipantId, participantId));
+        return count != null && count > 0;
+    }
+
+    /**
+     * 弹幕幂等：标记消息已消费（进队即占位）
      *
      * @return true 首次消费；false 重复投递
      */
-    private boolean markConsumed(String messageId) {
+    private boolean tryMarkConsumed(String messageId) {
         if (messageId == null || messageId.isEmpty()) {
             return true;
         }

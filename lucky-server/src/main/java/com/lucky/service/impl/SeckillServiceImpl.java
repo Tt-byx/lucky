@@ -105,7 +105,7 @@ public class SeckillServiceImpl implements SeckillService {
         stringRedisTemplate.opsForValue()
                 .set(RedisKeys.roundStock(roundId), String.valueOf(quota), CACHE_HOURS, TimeUnit.HOURS);
         // 本轮去重集合必须是干净的
-        stringRedisTemplate.delete(RedisKeys.roundUsers(roundId));
+        stringRedisTemplate.delete(RedisKeys.roundWinners(roundId));
 
         Map<String, String> meta = new HashMap<>();
         meta.put("activityId", String.valueOf(round.getActivityId()));
@@ -237,16 +237,22 @@ public class SeckillServiceImpl implements SeckillService {
     /**
      * 执行抢奖 Lua 脚本
      * 抽成 protected 方法是为了单测能 spy 覆盖返回值，不用去 mock Redis 的 varargs
+     *
+     * 第 5 个 key 和两个新参数是为了让「扣名额」与「登记在途」在同一个脚本里完成：
+     * 名额一旦被扣，补偿任务必然能知道该找谁要结果，不存在只扣不记的中间态。
      */
     protected Long executeSeckillScript(Long roundId, Long activityId, Long participantId) {
         return stringRedisTemplate.execute(
                 seckillScript,
                 List.of(RedisKeys.roundStock(roundId),
-                        RedisKeys.roundUsers(roundId),
+                        RedisKeys.roundWinners(roundId),
                         RedisKeys.activityWinners(activityId),
-                        RedisKeys.joinRate(participantId)),
+                        RedisKeys.joinRate(participantId),
+                        RedisKeys.joinPending()),
                 participantId.toString(),
-                String.valueOf(MAX_CLICKS_PER_SECOND));
+                String.valueOf(MAX_CLICKS_PER_SECOND),
+                String.valueOf(System.currentTimeMillis()),
+                roundId.toString());
     }
 
     /**
@@ -256,7 +262,7 @@ public class SeckillServiceImpl implements SeckillService {
         return stringRedisTemplate.execute(
                 rollbackScript,
                 List.of(RedisKeys.roundStock(roundId),
-                        RedisKeys.roundUsers(roundId),
+                        RedisKeys.roundWinners(roundId),
                         RedisKeys.activityWinners(activityId)),
                 participantId.toString());
     }
@@ -286,7 +292,7 @@ public class SeckillServiceImpl implements SeckillService {
     public void clearRound(Long roundId, Long activityId) {
         stringRedisTemplate.delete(List.of(
                 RedisKeys.roundStock(roundId),
-                RedisKeys.roundUsers(roundId),
+                RedisKeys.roundWinners(roundId),
                 RedisKeys.roundMeta(roundId),
                 RedisKeys.roundFinishLock(roundId)
         ));

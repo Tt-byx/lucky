@@ -7,7 +7,9 @@ COPY docker/maven-settings.xml /root/.m2/settings.xml
 COPY lucky-server/pom.xml .
 RUN mvn dependency:go-offline -B
 COPY lucky-server/src ./src
-RUN mvn package -DskipTests -B
+# 依赖已在上一层全部预热，这里离线打包：
+# 避免构建期再去镜像源校验 pom（镜像源一次 TLS 抖动就会让整个镜像构建失败）
+RUN mvn package -DskipTests -B -o
 
 FROM eclipse-temurin:17-jre-alpine
 

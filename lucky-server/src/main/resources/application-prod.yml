@@ -121,6 +121,11 @@ lucky:
     secret: ${JWT_SECRET:?JWT_SECRET 环境变量未设置，请执行 openssl rand -hex 32 生成}
     expiration: 86400000
   base-url: ${BASE_URL:http://localhost}
+  # 抢奖在途补偿（现场可临时切成 rollback，让名额立刻归还）
+  seckill:
+    compensate:
+      mode: ${SECKILL_COMPENSATE_MODE:resend}
+      max-resend: ${SECKILL_MAX_RESEND:3}
 
 # 阿里云 OSS 配置（可选）
 alibaba:

@@ -124,6 +124,14 @@ lucky:
     lock-wait-seconds: 3
     # 分布式锁持有时间（秒）
     lock-lease-seconds: 30
+  # 抢奖在途补偿
+  seckill:
+    compensate:
+      # resend：优先补发（用户已看到「抢奖成功」，系统欠他一条记录）
+      # rollback：直接归还名额，让用户重抢
+      mode: resend
+      # 补发次数上限，用尽后降级为回滚
+      max-resend: 3
 
 # 阿里云 OSS 配置
 alibaba:

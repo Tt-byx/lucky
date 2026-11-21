@@ -15,9 +15,9 @@ public final class RedisKeys {
         return "lucky:round:stock:" + roundId;
     }
 
-    /** 本轮已抢到的人（Set） */
-    public static String roundUsers(Long roundId) {
-        return "lucky:round:users:" + roundId;
+    /** 本轮已抢到的人（Set，预扣阶段的抢到者，最终以 DB winner 表为准） */
+    public static String roundWinners(Long roundId) {
+        return "lucky:round:winners:" + roundId;
     }
 
     /** 本活动已中奖的人（Set，跨轮次去重） */
@@ -56,9 +56,39 @@ public final class RedisKeys {
         return "lucky:participant:obj:" + participantId;
     }
 
-    /** MQ 消费幂等标记 */
+    /** MQ 消费幂等标记（弹幕用：进队即占位，丢一条无所谓） */
     public static String mqDedup(String messageId) {
         return "lucky:mq:dedup:" + messageId;
+    }
+
+    /**
+     * MQ 消费「已完成」标记（抢奖用：业务真正做完才写）
+     *
+     * 为什么抢奖不能沿用进队即占位的写法：
+     *   占位标记写在业务之前，一旦进程在「已占位、未落库」之间崩溃，
+     *   broker 重投时标记命中、消息被 ack 丢弃，业务就永久丢失了。
+     *   拆成「完成才写」之后，重投一定会重做，由 winner 表的唯一索引保证不重复中奖。
+     */
+    public static String mqDedupDone(String messageId) {
+        return "lucky:mq:dedup:done:" + messageId;
+    }
+
+    /**
+     * 抢奖在途待确认集合（ZSET）
+     *
+     * member = roundId:participantId，score = 下一次检查时间戳（毫秒）。
+     *
+     * 写入放在 seckill.lua 里，和 DECR 原子完成 —— 只要名额被扣了，
+     * 就一定有对应的待确认记录，不会出现「扣了名额但没人知道该补偿谁」。
+     * 消费端落库成功后 ZREM；超过阈值仍查不到 winner 记录的由补偿任务裁决。
+     */
+    public static String joinPending() {
+        return "lucky:join:pending";
+    }
+
+    /** 待确认记录的补发次数（Hash，field = roundId:participantId） */
+    public static String joinPendingRetry() {
+        return "lucky:join:pending:retry";
     }
 
     /**

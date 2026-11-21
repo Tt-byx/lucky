@@ -363,6 +363,29 @@ function connectWebSocket() {
               && msg.data.remaining !== undefined && msg.data.remaining !== null) {
             activeRound.value.remaining = msg.data.remaining
           }
+          // 补偿任务补发成功时，服务端会重新广播一次中奖结果。
+          // 这里认领自己的那条，把领奖码补上——否则用户会一直停在「生成中」，
+          // 直到自己刷新页面才发现其实早就中了。
+          if (participant.value && msg.data.participantId === participant.value.id && msg.data.claimCode) {
+            joinState.value = 'won'
+            lastJoinLost.value = false
+            joinResult.value = {
+              ...(joinResult.value || {}),
+              claimCode: msg.data.claimCode,
+              prizeId: msg.data.prizeId
+            }
+          }
+          break
+        case 'lottery_join_failed':
+          // 补偿任务补发多次仍无记录，名额已被归还。
+          // 只有还停在「生成中」的才需要回退状态，已经拿到领奖码的不受影响。
+          if (participant.value && msg.data.participantId === participant.value.id
+              && joinState.value === 'won' && !joinResult.value?.claimCode) {
+            joinState.value = 'idle'
+            joinResult.value = null
+            lastJoinLost.value = true
+            alert(msg.data.reason || '本轮未能确认你的名额，已为你释放，可以重新抢')
+          }
           break
         case 'lottery_round_end':
           if (!activeRound.value || msg.data.roundId === activeRound.value.roundId) {
