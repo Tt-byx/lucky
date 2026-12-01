@@ -83,3 +83,9 @@ bench/e2e/*.log
 # 数据库备份文件（由 docker/backup-db.sh 生成）
 backups/
 logs/
+
+# 个人求职材料：简历、题库、导出件一概不入库
+*.docx
+*.bundle
+bench/.resume_export.html
+/面试题库-*.md
